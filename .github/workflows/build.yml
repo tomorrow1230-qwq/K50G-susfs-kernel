@@ -1,0 +1,27 @@
+name: Build K50G Kernel with SuSFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_branch:
+        description: 'SuSFS branch/tag'
+        required: false
+        default: 'gki-5.10'
+      kernel_branch:
+        description: 'Kernel branch'
+        required: false
+        default: 'lineage-23.2'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: Ingres-Centre/android_kernel_xiaomi_sm8450
+          ref: ${{ github.event.inputs.kernel_branch || 'lineage-23.2' }}
+          path: kernel
+          fetch-depth: 1

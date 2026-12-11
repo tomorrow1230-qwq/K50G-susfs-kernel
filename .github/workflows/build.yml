@@ -15,7 +15,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    timeout-minutes: 355
 
     steps:
       - name: Checkout kernel source
@@ -29,10 +29,11 @@ jobs:
       - name: Clone SuSFS patches from GitLab
         run: |
           BRANCH="${{ github.event.inputs.susfs_branch || 'gki-android13-5.10' }}"
-          echo "克隆 SuSFS 分支: $BRANCH"
+          echo "分支: $BRANCH"
           git clone --depth=1 -b "$BRANCH" \
             https://gitlab.com/simonpunk/susfs4ksu.git susfs
-          ls susfs/
+          echo "=== 内容 ==="
+          find susfs -name "*.patch" -o -name "*.sh" | head -20
 
       - name: Free disk space
         run: |
@@ -44,7 +45,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential ccache cpio curl flex git \
+            bc bison build-essential ccache cpio curl flex git patch \
             g++-multilib gcc-multilib gnupg gperf imagemagick \
             lib32ncurses5-dev lib32readline-dev liblz4-tool \
             libncurses5 libncurses5-dev libssl-dev libxml2 libxml2-utils \
@@ -55,48 +56,50 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           max-size: 10G
-          key: k50g-kernel-v1
+          key: k50g-kernel-v2
 
       - name: Download AOSP Clang
         run: |
-          mkdir -p $HOME/toolchain
-          cd $HOME/toolchain
+          mkdir -p $HOME/toolchain && cd $HOME/toolchain
           git clone --depth=1 \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
             -b main clang-aosp
-          ls clang-aosp/ | head -20
           CLANG_DIR=$(ls -d clang-aosp/clang-r* 2>/dev/null | tail -1)
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
-          echo "使用 Clang: $CLANG_DIR"
+          echo "Clang: $CLANG_DIR"
 
-      - name: Apply SuSFS patches
+      - name: Apply KernelSU + SuSFS patches
         working-directory: kernel
         run: |
-          SUSFS_DIR="$GITHUB_WORKSPACE/susfs"
-          echo "=== SuSFS 目录内容 ==="
-          ls -la $SUSFS_DIR/
+          PAT="$GITHUB_WORKSPACE/susfs/kernel_patches"
+          echo "=== 补丁文件 ==="
+          find "$PAT" -name "*.patch" | sort
 
-          SCRIPT=$(find $SUSFS_DIR -maxdepth 2 -name "*add_susfs*" -o -name "*susfs*.sh" 2>/dev/null | head -1)
-          echo "找到脚本: $SCRIPT"
-
-          if [ -n "$SCRIPT" ]; then
-            echo "==> 执行 $SCRIPT"
-            cd "$SUSFS_DIR"
-            bash "$(basename $SCRIPT)" "$GITHUB_WORKSPACE/kernel" || {
-              echo "一键脚本失败，尝试手动"
-              cd "$GITHUB_WORKSPACE/kernel"
-            }
+          echo ""
+          echo "############ 1. KernelSU 补丁 ############"
+          KSU_PATCH=$(find "$PAT/KernelSU" -name "*.patch" 2>/dev/null | head -1)
+          if [ -n "$KSU_PATCH" ]; then
+            echo "应用: $KSU_PATCH"
+            patch -p1 --forward < "$KSU_PATCH" || echo "⚠️ KSU 补丁部分失败（可能已存在）"
+          else
+            echo "⚠️ 未找到 KernelSU 补丁"
           fi
 
-          if [ ! -f "$GITHUB_WORKSPACE/kernel/fs/susfs.c" ]; then
-            echo "==> 手动复制文件"
-            find $SUSFS_DIR -name "susfs.c" -exec cp -v {} fs/ \;
-            find $SUSFS_DIR -name "susfs.h" -exec cp -v {} include/linux/ \;
-            find $SUSFS_DIR -name "susfs_def.h" -exec cp -v {} include/linux/ \;
+          echo ""
+          echo "############ 2. SuSFS 补丁 ############"
+          SUSFS_PATCH=$(find "$PAT" -maxdepth 1 -name "*add_susfs*.patch" | head -1)
+          if [ -n "$SUSFS_PATCH" ]; then
+            echo "应用: $SUSFS_PATCH"
+            patch -p1 --forward < "$SUSFS_PATCH" || echo "⚠️ SuSFS 补丁部分失败"
+          else
+            echo "❌ 未找到 SuSFS 补丁"
+            exit 1
           fi
 
+          echo ""
           echo "=== 验证 ==="
-          ls -la fs/susfs.c include/linux/susfs.h 2>/dev/null || echo "⚠️ 补丁文件缺失"
+          ls -la fs/susfs.c include/linux/susfs.h 2>/dev/null || echo "⚠️ 文件缺失"
+          grep -n "susfs" fs/Makefile | head -5
 
       - name: Configure kernel
         working-directory: kernel
@@ -106,7 +109,7 @@ jobs:
 
           cat >> arch/arm64/configs/gki_defconfig << 'EOF'
 
-          # ==== SUSFS ====
+          # ==== KernelSU + SUSFS ====
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
@@ -122,8 +125,8 @@ jobs:
 
           sed -i 's/^CONFIG_LSM=.*/CONFIG_LSM="lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf,susfs"/' arch/arm64/configs/gki_defconfig
 
-          echo "=== 验证配置 ==="
-          grep -E "CONFIG_LSM|CONFIG_KSU_SUSFS" arch/arm64/configs/gki_defconfig | head -15
+          echo "=== 验证 ==="
+          grep -E "CONFIG_LSM|CONFIG_KSU" arch/arm64/configs/gki_defconfig | head -20
 
       - name: Build kernel
         working-directory: kernel
@@ -134,12 +137,10 @@ jobs:
           export LLVM_IAS=1
           export PATH=$HOME/toolchain/$CLANG_DIR/bin:$PATH
 
-          echo "=== Clang 版本 ==="
           clang --version
 
-          echo "=== 生成 .config ==="
           make ARCH=arm64 CC=clang gki_defconfig
-          make ARCH=arm64 CC=clang -j$(nproc) \
+          make ARCH=arm64 CC=clang -j4 \
               CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
               Image 2>&1 | tee build.log
@@ -171,6 +172,7 @@ jobs:
           ls -la $GITHUB_WORKSPACE/boot_susfs.img
 
       - name: Upload artifacts
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: k50g-susfs-kernel
